@@ -1,3 +1,4 @@
+import datetime
 from urllib.parse import urlparse
 
 from django.conf import settings
@@ -7,6 +8,8 @@ from django.contrib.auth.models import User
 from django.http import HttpResponse, HttpResponseRedirect
 from django.test.testcases import TestCase
 from django.urls import reverse
+from django.utils import timezone
+from simple_sso.exceptions import WebserviceError
 from simple_sso.sso_server.models import Consumer, Token
 from simple_sso.utils import SyncConsumer, gen_secret_key
 from tests.urls import test_client
@@ -184,6 +187,83 @@ class SimpleSSOTests(TestCase):
         )
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.content, b"Bad Signature")
+
+    def _verify(self, token):
+        return test_client.consumer.consume(
+            reverse("simple-sso-verify"), {"access_token": token.access_token}
+        )
+
+    def _authorize(self, token):
+        return self.client.get(
+            reverse("simple-sso-authorize"), {"token": token.request_token}
+        )
+
+    def test_access_token_is_single_use(self):
+        user = User.objects.create_user("alice", "alice@example.com", "alice")
+        token = Token.objects.create(
+            consumer=self._get_consumer(), redirect_to="/client/", user=user
+        )
+        self.assertEqual(self._verify(token)["username"], "alice")
+        self.assertFalse(Token.objects.filter(pk=token.pk).exists())
+        with self.assertRaises(WebserviceError):
+            self._verify(token)
+
+    def test_bound_request_token_cannot_be_rebound(self):
+        alice = User.objects.create_user("alice", "alice@example.com", "alice")
+        bob = User.objects.create_user("bob", "bob@example.com", "bob")
+        token = Token.objects.create(
+            consumer=self._get_consumer(), redirect_to="/client/"
+        )
+        with UserLoginContext(self, alice):
+            self.assertEqual(self._authorize(token).status_code, 302)
+        token.refresh_from_db()
+        bound_at = token.timestamp
+        for user in (bob, alice):
+            with UserLoginContext(self, user):
+                self.assertEqual(self._authorize(token).status_code, 403)
+        token.refresh_from_db()
+        self.assertEqual(token.user, alice)
+        self.assertEqual(token.timestamp, bound_at)
+        self.assertEqual(self._verify(token)["username"], "alice")
+
+    def test_authorize_visit_does_not_extend_token(self):
+        token = Token.objects.create(
+            consumer=self._get_consumer(), redirect_to="/client/"
+        )
+        created_at = token.timestamp
+        # anonymous visit: redirect to the login page
+        self.assertEqual(self._authorize(token).status_code, 302)
+        token.refresh_from_db()
+        self.assertEqual(token.timestamp, created_at)
+
+    def test_binding_restarts_timeout(self):
+        user = User.objects.create_user("alice", "alice@example.com", "alice")
+        token = Token.objects.create(
+            consumer=self._get_consumer(),
+            redirect_to="/client/",
+            timestamp=timezone.now() - datetime.timedelta(minutes=4),
+        )
+        with UserLoginContext(self, user):
+            self.assertEqual(self._authorize(token).status_code, 302)
+        token.refresh_from_db()
+        self.assertLess(timezone.now() - token.timestamp, datetime.timedelta(minutes=1))
+
+    def test_access_token_timeout(self):
+        user = User.objects.create_user("alice", "alice@example.com", "alice")
+        consumer = self._get_consumer()
+        for age, valid in ((1, True), (3, False)):
+            token = Token.objects.create(
+                consumer=consumer,
+                redirect_to="/client/",
+                user=user,
+                timestamp=timezone.now() - datetime.timedelta(minutes=age),
+            )
+            if valid:
+                self.assertEqual(self._verify(token)["username"], "alice")
+            else:
+                with self.assertRaises(WebserviceError):
+                    self._verify(token)
+            self.assertFalse(Token.objects.filter(pk=token.pk).exists())
 
     def test_custom_keygen(self):
         # WARNING: The following test uses a key generator function that is

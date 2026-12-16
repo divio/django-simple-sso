@@ -134,6 +134,9 @@ class BaseProvider(object):
         except Exception:
             self.report_exception()
             return 400, "Failed to process the request"
+        # Providers return an HttpResponse to report an error.
+        if isinstance(raw_response_data, HttpResponse):
+            return raw_response_data.status_code, raw_response_data.content
         response_data = signer.dumps(raw_response_data)
         return 200, response_data
 
