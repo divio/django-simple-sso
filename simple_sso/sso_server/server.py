@@ -64,7 +64,8 @@ class AuthorizeView(View):
             return self.token_not_found()
         if not self.check_token_timeout():
             return self.token_timeout()
-        self.token.refresh()
+        if self.token.user_id is not None:
+            return self.token_already_bound()
         if request.user.is_authenticated:
             return self.handle_authenticated_user()
         else:
@@ -79,9 +80,15 @@ class AuthorizeView(View):
     def token_timeout(self):
         return HttpResponseForbidden("Token timed out")
 
+    def token_already_bound(self):
+        return HttpResponseForbidden("Token already used")
+
+    def get_token_timeout(self):
+        return self.server.token_timeout
+
     def check_token_timeout(self):
         delta = timezone.now() - self.token.timestamp
-        if delta > self.server.token_timeout:
+        if delta > self.get_token_timeout():
             self.token.delete()
             return False
         else:
@@ -108,8 +115,13 @@ class AuthorizeView(View):
         return HttpResponseForbidden("Access denied")
 
     def success(self):
-        self.token.user = self.request.user
-        self.token.save()
+        # Bind once. The filter makes a concurrent second bind update zero rows.
+        # The timestamp restarts: access_token_timeout counts from the bind.
+        bound = Token.objects.filter(pk=self.token.pk, user__isnull=True).update(
+            user=self.request.user, timestamp=timezone.now()
+        )
+        if not bound:
+            return self.token_already_bound()
         serializer = URLSafeTimedSerializer(self.token.consumer.private_key)
         parse_result = urlparse(self.token.redirect_to)
         query_dict = QueryDict(parse_result.query, mutable=True)
@@ -128,6 +140,9 @@ class AuthorizeView(View):
 
 
 class VerificationProvider(Provider, AuthorizeView):
+    def get_token_timeout(self):
+        return self.server.access_token_timeout
+
     def provide(self, data):
         token = data["access_token"]
         try:
@@ -140,6 +155,10 @@ class VerificationProvider(Provider, AuthorizeView):
             return self.token_timeout()
         if not self.token.user:
             return self.token_not_bound()
+        # Single use. A concurrent verification of the same token deletes zero rows.
+        deleted, _ = Token.objects.filter(pk=self.token.pk).delete()
+        if not deleted:
+            return self.token_not_found()
         extra_data = data.get("extra_data", None)
         return self.server.get_user_data(
             self.token.user, self.consumer, extra_data=extra_data
@@ -157,7 +176,10 @@ class Server:
     request_token_provider = RequestTokenProvider
     authorize_view = AuthorizeView
     verification_provider = VerificationProvider
+    # Time to bind a request token to a user, counted from its creation.
     token_timeout = datetime.timedelta(minutes=5)
+    # Time to verify an access token, counted from the bind.
+    access_token_timeout = datetime.timedelta(minutes=2)
     client_admin = ConsumerAdmin
     auth_view_name = "login"
 

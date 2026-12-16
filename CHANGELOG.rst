@@ -5,6 +5,14 @@ Changelog
 unreleased
 ==========
 
+* Security: access tokens are single-use. The server deletes the token on a
+  successful verification.
+* Security: a request token can be bound to a user only once. The authorize
+  view answers ``403`` for a token that is already bound.
+* Security: visiting the authorize view no longer extends the token lifetime.
+* Security: added ``Server.access_token_timeout``, 2 minutes by default. The
+  consumer must verify the access token within this time after the user is
+  bound. ``Server.token_timeout`` now only covers the time before the bind.
 * Fixed ``auth/verify`` answering ``500`` instead of ``403`` for an invalid,
   expired or unbound token.
 
