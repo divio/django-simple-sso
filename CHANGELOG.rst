@@ -2,6 +2,12 @@
 Changelog
 =========
 
+unreleased
+==========
+
+* Fixed ``auth/verify`` answering ``500`` instead of ``403`` for an invalid,
+  expired or unbound token.
+
 1.4.1 (2026-11-19)
 ==================
 
